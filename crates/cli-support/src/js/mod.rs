@@ -525,6 +525,16 @@ impl<'a> Context<'a> {
         } else {
             String::new()
         };
+        // Class expressions are passed to jsifier as an `=`-prefixed string
+        // snippet, which it emits as `var <id> = class <id> {...};` (an
+        // `export var` under MODULARIZE=instance). A live class value would be
+        // emitted as a `class` *declaration*, and `export class` crashes
+        // emcc's acorn-optimizer ExportNamedDeclaration handling.
+        let value = if value.trim_start().starts_with("class ") {
+            Cow::Owned(format!("{:?}", format!("={value}")))
+        } else {
+            Cow::Borrowed(value)
+        };
         self.emscripten_library(&format!(
             "addToLibrary({{\n    ${identifier}: {value},\n    \
              ${identifier}__deps: [{}]{postset_field}{export_attrs}\n}});",
@@ -920,15 +930,16 @@ impl<'a> Context<'a> {
 
         let mut ts = String::new();
 
-        if self.config.mode.no_modules() {
-            let mut iife = "
-            let wasm_bindgen = (function(exports) {
+        if let OutputMode::NoModules { global } = &self.config.mode {
+            let mut iife = format!(
+                "
+            let {global} = (function(exports) {{
             let script_src;
-            if (typeof document !== 'undefined' && document.currentScript !== null) {
+            if (typeof document !== 'undefined' && document.currentScript !== null) {{
                 script_src = new URL(document.currentScript.src, location.href).toString();
-            }
+            }}
             "
-            .to_owned();
+            );
             iife.push_str(&self.globals);
             iife.push_str(
                 "
@@ -937,7 +948,7 @@ impl<'a> Context<'a> {
                 ",
             );
             self.globals = iife;
-            ts = String::from("declare namespace wasm_bindgen {\n");
+            ts = format!("declare namespace {global} {{\n");
             ts.push_str(&self.typescript);
             ts.push_str("\n}");
         } else if matches!(self.config.mode, OutputMode::Emscripten) {
@@ -1276,29 +1287,45 @@ impl<'a> Context<'a> {
         let setup_function_declaration;
         let mut sync_init_function = String::new();
         let declare_or_export;
-        if self.config.mode.no_modules() {
+        let init_sync_fn = format!(
+            "\
+            /**\n\
+            * Instantiates the given `module`, which can either be bytes or\n\
+            * a precompiled `WebAssembly.Module`.\n\
+            *\n\
+            * @param {{{{ module: SyncInitInput{memory_param}{stack_size} }}}} module - Passing `SyncInitInput` directly is deprecated.\n\
+            {memory_doc}\
+            *\n\
+            * @returns {{InitOutput}}\n\
+            */\n\
+            export function initSync(module: {{ module: SyncInitInput{memory_param}{stack_size} }} | SyncInitInput{memory_param}): InitOutput;\n\
+            "
+        );
+
+        if let OutputMode::NoModules { global } = &self.config.mode {
             declare_or_export = "declare";
-            setup_function_declaration = "declare function wasm_bindgen";
+            setup_function_declaration = format!("declare function {global}");
+
+            // `initSync` is attached to the init function object at runtime.
+            sync_init_function.push_str(&format!(
+                "\
+                declare type SyncInitInput = BufferSource | WebAssembly.Module;\n\n\
+                declare namespace {global} {{\n\
+                {init_sync_fn}\
+                }}\n\n\
+                "
+            ));
         } else {
             declare_or_export = "export";
 
             sync_init_function.push_str(&format!(
                 "\
-                {declare_or_export} type SyncInitInput = BufferSource | WebAssembly.Module;\n\n\
-                /**\n\
-                * Instantiates the given `module`, which can either be bytes or\n\
-                * a precompiled `WebAssembly.Module`.\n\
-                *\n\
-                * @param {{{{ module: SyncInitInput{memory_param}{stack_size} }}}} module - Passing `SyncInitInput` directly is deprecated.\n\
-                {memory_doc}\
-                *\n\
-                * @returns {{InitOutput}}\n\
-                */\n\
-                export function initSync(module: {{ module: SyncInitInput{memory_param}{stack_size} }} | SyncInitInput{memory_param}): InitOutput;\n\n\
+                export type SyncInitInput = BufferSource | WebAssembly.Module;\n\n\
+                {init_sync_fn}\n\
                 "
             ));
 
-            setup_function_declaration = "export default function __wbg_init";
+            setup_function_declaration = "export default function __wbg_init".to_string();
         }
         Ok(format!(
             "\n\
@@ -1797,17 +1824,27 @@ if (require('worker_threads').isMainThread) {{
         // function bodies, so we have to enumerate explicitly. We union
         // `adapter_deps` with `emscripten_global_deps` so symbols that are
         // *only* declared globally (e.g. `$heap`) are also pulled in.
+        // References below use the identifiers emcc's `assignWasmExports`
+        // receiving code binds at the top level for every wasm export (see
+        // `wasm_export_ref`). `_initialize` is only referenced when the module
+        // actually exports it, since its receiving binding otherwise doesn't
+        // exist. It runs static constructors on --no-entry builds.
+        let initialize_logic = if self.module.exports.iter().any(|e| e.name == "_initialize") {
+            format!("{}();", emscripten_mangle("_initialize"))
+        } else {
+            String::new()
+        };
+        let start_logic = if needs_manual_start {
+            format!("{}();", emscripten_mangle("__wbindgen_start"))
+        } else {
+            String::new()
+        };
+
         let init_deps: BTreeSet<&str> = std::iter::once("addOnInit")
             .chain(self.adapter_deps.iter().map(String::as_str))
             .chain(self.emscripten_global_deps.iter().map(String::as_str))
             .collect();
         let init_dep_refs: Vec<String> = init_deps.iter().map(|d| format!("'${d}'")).collect();
-
-        let start_logic = if needs_manual_start {
-            "wasmExports['__wbindgen_start']();"
-        } else {
-            ""
-        };
 
         // `__force` keeps `$initBindgen` (and, via its `__deps`, every global
         // helper) in the build even though no compiled code references it.
@@ -1822,11 +1859,7 @@ if (require('worker_threads').isMainThread) {{
                 $initBindgen__postset: 'addOnInit(initBindgen);',
                 $initBindgen__force: true,
                 $initBindgen: () => {{
-                    // Call emscripten's _initialize to run static constructors
-                    // (needed for --no-entry builds)
-                    if (wasmExports['_initialize']) {{
-                        wasmExports['_initialize']();
-                    }}
+                    {initialize_logic}
                     {start_logic}
                     {classes_and_exports}
                 }}
@@ -2739,6 +2772,7 @@ if (require('worker_threads').isMainThread) {{
                         );
                         continue;
                     }
+                    self.export_name_list.push(export_name.clone());
                     let definition = if !existing {
                         format!("const {identifier} = {{}};\n{ns_dst}")
                     } else {
@@ -6800,6 +6834,7 @@ addToLibrary({
                             &mut sink,
                             Some(&mut new_refs),
                             &self.qualified_to_identifier,
+                            false,
                         );
                     }
                 }
@@ -6828,12 +6863,15 @@ addToLibrary({
                     AuxDynamicUnionVariant::Literal(s) => s.clone(),
                     AuxDynamicUnionVariant::Type(ty) => {
                         let mut ts = String::new();
+                        // Dynamic union aliases are shared between argument
+                        // and return positions, so keep bare typed arrays.
                         adapter2ts(
                             ty,
                             TypePosition::Return,
                             &mut ts,
                             None,
                             &self.qualified_to_identifier,
+                            false,
                         );
                         ts
                     }
@@ -7019,13 +7057,17 @@ addToLibrary({
     }
 
     /// JS expression that reaches a wasm export by name, honoring the output
-    /// mode. The emscripten target reaches exports through emscripten's own
-    /// `wasmExports` object using bracket (string-literal) access, which is the
-    /// form emcc's DCE graph and import/export minifier track and rename in
-    /// lockstep; other modes use the local `wasm` binding.
+    /// mode. The emscripten target never reads `wasmExports['name']` inline in
+    /// inner functions — emcc's metadce/minify export tracking doesn't reliably
+    /// cover name-keyed accesses there across versions. Instead it references
+    /// the identifier emcc's own top-level receiving code (`assignWasmExports`)
+    /// binds for every wasm export: the asmjs-mangled name. Those bindings are
+    /// the canonical DCE-graph pairs (kept iff used, dropped together with the
+    /// wasm export otherwise) and are renamed by the import/export minifier in
+    /// lockstep with the wasm. Other modes use the local `wasm` binding.
     fn wasm_export_ref(&self, name: &str) -> String {
         if matches!(self.config.mode, OutputMode::Emscripten) {
-            format!("wasmExports['{name}']")
+            emscripten_mangle(name)
         } else {
             format!("wasm.{name}")
         }
@@ -7660,6 +7702,19 @@ fn define_namespace_export(
         define_namespace_export(&mut ns.ns, export_name, &ns_path[1..], export)?;
     }
     Ok(())
+}
+
+/// Mirror of emscripten's `shared.asmjs_mangle`: the JS identifier emcc's
+/// top-level receiving code (`assignWasmExports`) binds a wasm export to.
+/// Internal symbols keep their name; everything else is prefixed with `_`.
+fn emscripten_mangle(name: &str) -> String {
+    match name {
+        "memory" | "__indirect_function_table" | "__asyncify_data" | "__asyncify_state" => {
+            name.to_string()
+        }
+        _ if name.starts_with("dynCall_") => name.to_string(),
+        _ => format!("_{name}"),
+    }
 }
 
 /// Returns a string to tack on to the end of an expression to access a

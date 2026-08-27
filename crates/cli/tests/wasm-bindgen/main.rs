@@ -262,7 +262,7 @@ fn one_export_works() {
         .unwrap();
 }
 
-/// A `generic_per_mono` import declared in an upstream crate must still bind
+/// A `experimental_generic_mono` import declared in an upstream crate must still bind
 /// when that crate's `extern "C"` block contains *nothing else*.
 ///
 /// The crate's `#[link_section = "__wasm_bindgen_unstable"]` AST metadata lives
@@ -278,8 +278,8 @@ fn one_export_works() {
 /// non-LTO build — `lto = true` merges everything and masks the problem
 /// entirely, which is why this regressed without CI noticing.
 #[test]
-fn cross_crate_generic_per_mono_only_block() {
-    let mut project = Project::new("cross_crate_generic_per_mono_only_block");
+fn cross_crate_experimental_generic_mono_only_block() {
+    let mut project = Project::new("cross_crate_experimental_generic_mono_only_block");
     project
         .dep("upstream_generic = { path = 'upstream_generic' }")
         .file(
@@ -307,7 +307,7 @@ fn cross_crate_generic_per_mono_only_block() {
                 use wasm_bindgen::prelude::*;
                 #[wasm_bindgen]
                 extern "C" {
-                    #[wasm_bindgen(generic_per_mono)]
+                    #[wasm_bindgen(experimental_generic_mono)]
                     pub fn shared_log<T>(x: T);
                 }
             "#,
@@ -326,7 +326,8 @@ fn cross_crate_generic_per_mono_only_block() {
 
     let out_dir = project.wasm_bindgen("--target web").unwrap();
     let js =
-        fs::read_to_string(out_dir.join("cross_crate_generic_per_mono_only_block.js")).unwrap();
+        fs::read_to_string(out_dir.join("cross_crate_experimental_generic_mono_only_block.js"))
+            .unwrap();
 
     // One manufactured shim per monomorphisation, each calling the upstream
     // import. `u32` crosses as a number, `&str` as a (ptr, len) pair.
@@ -361,8 +362,8 @@ fn cross_crate_generic_per_mono_only_block() {
 /// same applies to any prelude crate name, so `alloc` and `std` are shadowed here
 /// too to keep the whole expansion honest.
 #[test]
-fn generic_per_mono_shim_paths_survive_shadowing() {
-    let mut project = Project::new("generic_per_mono_shim_paths_survive_shadowing");
+fn experimental_generic_mono_shim_paths_survive_shadowing() {
+    let mut project = Project::new("experimental_generic_mono_shim_paths_survive_shadowing");
     project.file(
         "src/lib.rs",
         r#"
@@ -376,18 +377,18 @@ fn generic_per_mono_shim_paths_survive_shadowing() {
             #[wasm_bindgen]
             extern "C" {
                 // Covers the `WasmRet<..>`-returning shim shape.
-                #[wasm_bindgen(generic_per_mono)]
+                #[wasm_bindgen(experimental_generic_mono)]
                 fn echo<T>(x: T) -> T;
                 // Covers the unit-returning shim shape, which builds its marker
                 // call as a statement rather than a tail expression.
-                #[wasm_bindgen(generic_per_mono)]
+                #[wasm_bindgen(experimental_generic_mono)]
                 fn sink<T>(x: T);
                 // Covers the `slice_to_array` rewrite, which names both
                 // `alloc::vec::Vec` (in the describe type) and `core::option::Option`
                 // (in the ABI conversion for the `Option<&[T]>` shape).
-                #[wasm_bindgen(generic_per_mono, slice_to_array)]
+                #[wasm_bindgen(experimental_generic_mono, slice_to_array)]
                 fn take_slice<T>(xs: &[u32], t: T);
-                #[wasm_bindgen(generic_per_mono, slice_to_array)]
+                #[wasm_bindgen(experimental_generic_mono, slice_to_array)]
                 fn take_opt_slice<T>(xs: Option<&[u32]>, t: T);
             }
 
@@ -420,8 +421,8 @@ fn generic_per_mono_shim_paths_survive_shadowing() {
 /// controls, so pin it: if it ever stops holding, this fails at the point the
 /// toolchain changes rather than in a user's bug report.
 #[test]
-fn generic_per_mono_unsafe_op_in_unsafe_fn() {
-    let mut project = Project::new("generic_per_mono_unsafe_op_in_unsafe_fn");
+fn experimental_generic_mono_unsafe_op_in_unsafe_fn() {
+    let mut project = Project::new("experimental_generic_mono_unsafe_op_in_unsafe_fn");
     project.file(
         "src/lib.rs",
         r#"
@@ -432,15 +433,15 @@ fn generic_per_mono_unsafe_op_in_unsafe_fn() {
             #[wasm_bindgen]
             extern "C" {
                 // Covers the `WasmRet<..>`-returning shim shape.
-                #[wasm_bindgen(generic_per_mono)]
+                #[wasm_bindgen(experimental_generic_mono)]
                 fn echo<T>(x: T) -> T;
                 // Covers the unit-returning shim shape, which builds its marker
                 // call as a statement rather than a tail expression.
-                #[wasm_bindgen(generic_per_mono)]
+                #[wasm_bindgen(experimental_generic_mono)]
                 fn sink<T>(x: T);
                 // Covers the `slice_to_array` rewrite, whose ABI conversion is
                 // spliced into the same unsafe body.
-                #[wasm_bindgen(generic_per_mono, slice_to_array)]
+                #[wasm_bindgen(experimental_generic_mono, slice_to_array)]
                 fn take_slice<T>(xs: &[u32], t: T);
             }
 
@@ -850,6 +851,64 @@ fn constructor_cannot_return_option_struct() {
         )
         .wasm_bindgen("--target web")
         .unwrap_err();
+}
+
+/// The externref table management in `src/externref.rs` must not pull in any
+/// panicking infrastructure in optimized builds: `RefCell::borrow_mut()`'s
+/// `#[track_caller]` panic path materializes a `core::panic::Location`
+/// (including the full source path string) in `.rodata`, which not even
+/// `wasm-opt` can remove (data segments are never GC'd). With debug assertions
+/// disabled no `externref.rs` location data may remain in the compiled wasm.
+#[test]
+fn externref_table_ops_have_no_panic_location_data() {
+    let mut project = Project::new("externref_no_panic_location_data");
+    project
+        .file(
+            "src/lib.rs",
+            r#"
+                use wasm_bindgen::prelude::*;
+                #[wasm_bindgen]
+                pub fn take(v: JsValue) -> JsValue {
+                    v
+                }
+            "#,
+        )
+        .file(
+            "Cargo.toml",
+            &format!(
+                "
+                    [package]
+                    name = \"externref_no_panic_location_data\"
+                    authors = []
+                    version = \"1.0.0\"
+                    edition = '2021'
+
+                    [dependencies]
+                    wasm-bindgen = {{ path = '{}' }}
+
+                    [lib]
+                    crate-type = ['cdylib']
+
+                    [workspace]
+
+                    [profile.dev]
+                    opt-level = 's'
+                    debug = false
+                    debug-assertions = false
+                    overflow-checks = false
+                    codegen-units = 1
+                ",
+                REPO_ROOT.display(),
+            ),
+        );
+    let wasm = project.build().to_owned();
+
+    let bytes = fs::read(&wasm).unwrap();
+    let needle = b"src/externref.rs";
+    assert!(
+        !bytes.windows(needle.len()).any(|w| w == needle),
+        "optimized wasm embeds panic location data for src/externref.rs"
+    );
 }
 
 /// Shared Rust source for termination / reset-state tests.
@@ -2815,10 +2874,13 @@ fn emscripten_exports_hoisted_to_library_symbols() {
         lib.contains("$add__postset: \"Module['add'] = add;\""),
         "add should attach to Module via __postset:\n{lib}"
     );
-    // Class + its finalization registry hoisted to library symbols.
+    // Class + its finalization registry hoisted to library symbols. Classes
+    // are `=`-prefixed string snippets so jsifier emits `var Counter = class
+    // Counter {...}` rather than an `export class` declaration (which crashes
+    // emcc's acorn-optimizer).
     assert!(
-        lib.contains("$Counter: class Counter"),
-        "Counter should be a hoisted library class:\n{lib}"
+        lib.contains(r#"$Counter: "=class Counter"#),
+        "Counter should be a hoisted string-snippet library class:\n{lib}"
     );
     assert!(
         lib.contains("$CounterFinalization:"),
@@ -2874,7 +2936,7 @@ fn emscripten_exports_hoisted_to_library_symbols() {
     );
     // A private class is hoisted but must NOT be exposed as a public export.
     assert!(
-        lib.contains("$Secret: class Secret"),
+        lib.contains(r#"$Secret: "=class Secret"#),
         "private class should still be hoisted as a library symbol:\n{lib}"
     );
     assert!(
@@ -2967,7 +3029,7 @@ fn emscripten_jspi_codegen() {
         "compute should hoist as an async library function:\n{lib}"
     );
     assert!(
-        lib.contains("WebAssembly.promising(wasmExports['do_work'])"),
+        lib.contains("WebAssembly.promising(_do_work)"),
         "do_work should call through WebAssembly.promising:\n{lib}"
     );
     assert!(
@@ -4290,5 +4352,63 @@ describe('jspi async-only module', () => {
     });
 });
 "#,
+    );
+}
+
+#[test]
+fn stripped_custom_section_errors_helpfully() {
+    // Post-processing tools (e.g. `llvm-objcopy --strip-all`, which since
+    // LLVM 23 removes all custom sections) can strip `__wasm_bindgen_unstable`
+    // from a module before the CLI runs. The module still contains all the
+    // wasm-bindgen shims, so this must produce an actionable error rather
+    // than the confusing "import of `X` doesn't have an adapter listed".
+    let mut project = Project::new("stripped_custom_section_errors_helpfully");
+    project.file(
+        "src/lib.rs",
+        r#"
+            use wasm_bindgen::prelude::*;
+
+            #[wasm_bindgen]
+            extern "C" {
+                fn alert(s: &str);
+            }
+
+            #[wasm_bindgen]
+            pub fn greet() {
+                alert("hi");
+            }
+        "#,
+    );
+
+    let built = project.build();
+    let mut module = ModuleConfig::new().parse_file(&built).unwrap();
+    while module
+        .customs
+        .remove_raw("__wasm_bindgen_unstable")
+        .is_some()
+    {}
+    let stripped = project.root.join("stripped.wasm");
+    module.emit_wasm_file(&stripped).unwrap();
+
+    let out_dir = project.root.join("pkg-stripped");
+    fs::create_dir_all(&out_dir).unwrap();
+    let err = wasm_bindgen_cli::wasm_bindgen::run_cli_with_args([
+        "wasm-bindgen".as_ref(),
+        "--target".as_ref(),
+        "web".as_ref(),
+        "--out-dir".as_ref(),
+        out_dir.as_os_str(),
+        stripped.as_os_str(),
+    ])
+    .unwrap_err();
+
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("`__wasm_bindgen_unstable` custom section is missing"),
+        "expected an actionable missing-section error, got: {err}"
+    );
+    assert!(
+        err.contains("strip"),
+        "error should point at custom-section stripping, got: {err}"
     );
 }

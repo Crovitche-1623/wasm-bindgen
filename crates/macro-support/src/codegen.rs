@@ -222,9 +222,15 @@ impl ToTokens for ast::Struct {
         let name_str = self.qualified_name.to_string();
         let name_len = name_str.chars().count() as u32;
         let name_chars: Vec<u32> = name_str.chars().map(|c| c as u32).collect();
+        // The Rust idents stay canonical so rustc diagnostics read cleanly;
+        // only the wasm symbols carry the per-crate hash.
         let new_fn = Ident::new(&shared::new_function(&name_str), Span::call_site());
+        let new_fn_symbol = crate::hash::crate_mangled_symbol(&shared::new_function(&name_str));
         let free_fn = Ident::new(&shared::free_function(&name_str), Span::call_site());
+        let free_fn_symbol = crate::hash::crate_mangled_symbol(&shared::free_function(&name_str));
         let unwrap_fn = Ident::new(&shared::unwrap_function(&name_str), Span::call_site());
+        let unwrap_fn_symbol =
+            crate::hash::crate_mangled_symbol(&shared::unwrap_function(&name_str));
         let wasm_bindgen = &self.wasm_bindgen;
         let class_abi = quote! {
             #wasm_bindgen::__rt::WasmPtr<#wasm_bindgen::__rt::WasmRefCell<#name>>
@@ -289,6 +295,7 @@ impl ToTokens for ast::Struct {
                     #[link(wasm_import_module = "__wbindgen_placeholder__")]
                     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
                     extern "C" {
+                        #[link_name = #new_fn_symbol]
                         fn #new_fn(ptr: #class_abi) -> u32;
                     }
 
@@ -310,7 +317,7 @@ impl ToTokens for ast::Struct {
             #[automatically_derived]
             const _: () = {
                 #wasm_bindgen::__wbindgen_coverage! {
-                #[no_mangle]
+                #[export_name = #free_fn_symbol]
                 #[doc(hidden)]
                 // `allow_delayed` is whether it's ok to not actually free the `ptr` immediately
                 // if it's still borrowed.
@@ -398,6 +405,7 @@ impl ToTokens for ast::Struct {
                     #[link(wasm_import_module = "__wbindgen_placeholder__")]
                     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
                     extern "C" {
+                        #[link_name = #unwrap_fn_symbol]
                         fn #unwrap_fn(ptr: u32) -> #class_abi;
                     }
 
@@ -502,6 +510,10 @@ impl ToTokens for ast::Struct {
                     &shared::upcast_function(&name_str, &parent_qualified),
                     Span::call_site(),
                 );
+                let upcast_fn_symbol = crate::hash::crate_mangled_symbol(&shared::upcast_function(
+                    &name_str,
+                    &parent_qualified,
+                ));
                 (quote! {
                     #[automatically_derived]
                     impl #wasm_bindgen::__rt::core::convert::AsRef<#field_ty> for #name {
@@ -514,7 +526,7 @@ impl ToTokens for ast::Struct {
                     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
                     #[automatically_derived]
                     const _: () = {
-                        #[no_mangle]
+                        #[export_name = #upcast_fn_symbol]
                         #[doc(hidden)]
                         pub unsafe extern "C-unwind" fn #upcast_fn(ptr: u32) -> u32 {
                             use #wasm_bindgen::__rt::alloc::rc::Rc;
@@ -550,8 +562,12 @@ impl ToTokens for ast::StructField {
         let rust_name = &self.rust_name;
         let struct_name = &self.struct_name;
         let ty = &self.ty;
+        // The Rust idents stay canonical so rustc diagnostics read cleanly;
+        // only the wasm symbols carry the per-crate hash.
         let getter = &self.getter;
         let setter = &self.setter;
+        let getter_symbol = crate::hash::crate_mangled_symbol(&getter.to_string());
+        let setter_symbol = crate::hash::crate_mangled_symbol(&setter.to_string());
 
         let maybe_assert_copy = if self.getter_with_clone.is_some() {
             quote! {}
@@ -581,7 +597,7 @@ impl ToTokens for ast::StructField {
             #[automatically_derived]
             const _: () = {
                 #wasm_bindgen::__wbindgen_coverage! {
-                #[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), no_mangle)]
+                #[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), export_name = #getter_symbol)]
                 #[doc(hidden)]
                 pub unsafe extern "C-unwind" fn #getter(js: #struct_abi)
                     -> #wasm_bindgen::convert::WasmRet<<#ty as #wasm_bindgen::convert::IntoWasmAbi>::Abi>
@@ -602,8 +618,12 @@ impl ToTokens for ast::StructField {
         })
         .to_tokens(tokens);
 
+        // The describe function is named after the wasm symbol, not the
+        // Rust ident, since cli-support matches descriptors to shims by
+        // stripping the `__wbindgen_describe_` prefix.
+        let getter_descriptor = Ident::new(&getter_symbol, Span::call_site());
         Descriptor {
-            ident: getter,
+            ident: &getter_descriptor,
             inner: quote! {
                 <#ty as WasmDescribe>::describe();
             },
@@ -629,7 +649,7 @@ impl ToTokens for ast::StructField {
             #[automatically_derived]
             const _: () = {
                 #wasm_bindgen::__wbindgen_coverage! {
-                #[no_mangle]
+                #[export_name = #setter_symbol]
                 #[doc(hidden)]
                 pub unsafe extern "C-unwind" fn #setter(
                     js: #struct_abi,
@@ -878,6 +898,7 @@ impl TryToTokens for ast::Export {
             converted_arguments.push(quote! { #ident });
         }
         let syn_unit = syn::Type::Tuple(syn::TypeTuple {
+            attrs: Vec::new(),
             elems: Default::default(),
             paren_token: Default::default(),
         });
@@ -2085,7 +2106,9 @@ impl ToTokens for ast::DynamicUnion {
         // Generate descriptor exports for each type variant so cli-support can look them up
         for (idx, ty) in type_variants.iter().enumerate() {
             let descriptor_name = Ident::new(
-                &shared::dynamic_union_variant(name_str, idx as u32),
+                &crate::hash::crate_mangled_symbol(&shared::dynamic_union_variant(
+                    name_str, idx as u32,
+                )),
                 Span::call_site(),
             );
             Descriptor {
@@ -2539,6 +2562,7 @@ impl TryToTokens for ast::ImportFunction {
         if let Some((_, class)) = class {
             let mut class = class.clone();
             if let syn::Type::Path(syn::TypePath {
+                attrs: _,
                 qself: None,
                 ref mut path,
             }) = class
@@ -2662,7 +2686,11 @@ fn is_spreadable_sequence(ty: &syn::Type) -> bool {
     match ty {
         // `[T]` and `[T; N]`.
         syn::Type::Slice(_) | syn::Type::Array(_) => true,
-        syn::Type::Path(syn::TypePath { qself: None, path }) => {
+        syn::Type::Path(syn::TypePath {
+            attrs: _,
+            qself: None,
+            path,
+        }) => {
             let Some(seg) = path.segments.last() else {
                 return false;
             };
@@ -2702,7 +2730,12 @@ impl ast::ImportFunction {
     /// (including a generic `-> T`), `catch`, `variadic`, `async` (including a
     /// generic `-> T`, since the value crossing the ABI is the `Promise` and the
     /// resolved value is converted inside `JsFuture<T>`), and `slice_to_array`
-    /// for slices with a concrete element type.
+    /// for slices with a concrete element type. Argument-position `impl Trait`
+    /// (e.g. `fn f(x: impl Clone)`, including nested, e.g. `Vec<impl Clone>`)
+    /// is also supported: it is desugared into a synthesized named type
+    /// parameter with the same bounds before any of the above logic runs, so
+    /// it is monomorphised exactly like a type parameter the user named
+    /// themselves.
     ///
     /// User-written trait bounds, both inline (`fn f<T: Trait>`) and in a `where`
     /// clause (including higher-ranked predicates), are part of the declared
@@ -2754,30 +2787,48 @@ impl ast::ImportFunction {
 
         // --- Generic-parameter guards (opt-in path, so bailing is safe) ---
         //
-        // `impl Trait` in argument position desugars to an anonymous generic
-        // type parameter, so a function like `fn f(x: impl Clone)` genuinely
-        // has one — it just has no name, and so never shows up in
-        // `self.generics`. Check for it before the "at least one type
-        // parameter" guard below, which would otherwise fire for exactly this
-        // shape with a misleading message (there *is* a type parameter).
-        // Per-mono codegen has no shim slot for an anonymous parameter yet,
-        // so this stays unsupported, just with its own diagnostic.
-        for arg in &self.function.arguments {
-            if let Some(impl_trait) = generics::find_impl_trait(&arg.pat_type.ty) {
-                bail_span!(
-                    impl_trait,
-                    "generic_per_mono does not support `impl Trait` in argument position yet; \
-                     name the type parameter explicitly (e.g. `fn f<T: Trait>(x: T)`) or use \
-                     the type-erasure generic path instead"
-                );
-            }
-        }
-        let type_params: Vec<&syn::Ident> =
-            self.generics.type_params().map(|tp| &tp.ident).collect();
+        // Argument-position `impl Trait` desugars to an anonymous generic
+        // type parameter: a function like `fn f(x: impl Clone)` genuinely has
+        // one, it just has no name, so it never shows up in `self.generics`.
+        // Per-mono codegen needs a real name for every type parameter it
+        // monomorphises over — one shows up in `where` bounds, the shim's own
+        // generic parameter list, and the `breaks_if_inlined::<..>`
+        // turbofish — so give each occurrence one: rewrite every `impl
+        // Trait` argument type into a synthesized named type parameter
+        // carrying the same bounds, exactly what a user would otherwise have
+        // to write by hand (`fn f<T: Trait>(x: T)`). This has to happen
+        // before `type_params` is computed below, since an argument whose
+        // *only* type parameter is an `impl Trait` would otherwise look like
+        // it has none.
+        //
+        // `arg_types` replaces `arg.pat_type.ty` as the source of truth for
+        // every argument's type for the rest of this function.
+        let mut synthesized_params: Vec<syn::GenericParam> = Vec::new();
+        let arg_types: Vec<syn::Type> = self
+            .function
+            .arguments
+            .iter()
+            .map(|arg| {
+                let mut ty = (*arg.pat_type.ty).clone();
+                generics::desugar_impl_trait(&mut ty, &mut synthesized_params);
+                ty
+            })
+            .collect();
+        let synthesized_type_idents = synthesized_params.iter().map(|p| match p {
+            syn::GenericParam::Type(tp) => &tp.ident,
+            _ => unreachable!("desugar_impl_trait only synthesizes type parameters"),
+        });
+
+        let type_params: Vec<&syn::Ident> = self
+            .generics
+            .type_params()
+            .map(|tp| &tp.ident)
+            .chain(synthesized_type_idents)
+            .collect();
         if type_params.is_empty() {
             bail_span!(
                 self.rust_name,
-                "generic_per_mono requires at least one type parameter"
+                "experimental_generic_mono requires at least one type parameter"
             );
         }
         let lifetime_params = generics::lifetime_params(&self.generics);
@@ -2815,7 +2866,7 @@ impl ast::ImportFunction {
             {
                 bail_span!(
                     self.rust_name,
-                    "generic_per_mono does not support class-level generic parameters yet; \
+                    "experimental_generic_mono does not support class-level generic parameters yet; \
                      use the type-erasure generic path instead"
                 );
             }
@@ -2832,12 +2883,11 @@ impl ast::ImportFunction {
         // shape that marshals to a JS array for *every* monomorphisation. A bare
         // `T` can be `u32`; `Option<T>`, `Box<T>` and `T::Item` are no better.
         if self.variadic {
-            if let Some(last) = self.function.arguments.last() {
-                let ty = &last.pat_type.ty;
+            if let Some(ty) = arg_types.last() {
                 if generics::uses_generic_params(ty, &type_params) && !is_spreadable_sequence(ty) {
                     bail_span!(
                         ty,
-                        "generic_per_mono requires the `variadic` argument to be a sequence when \
+                        "experimental_generic_mono requires the `variadic` argument to be a sequence when \
                          it mentions a type parameter, because it is spread with `...` on the JS \
                          side and must be iterable for every monomorphisation; use `Vec<T>`, \
                          `[T; N]` or `&[T]`, or the type-erasure generic path instead"
@@ -2896,7 +2946,8 @@ impl ast::ImportFunction {
         let mut arg_conversions = Vec::new();
         let mut describe_args = Vec::new();
         for (i, arg) in self.function.arguments.iter().enumerate() {
-            let ty = &*arg.pat_type.ty;
+            // Rewritten to desugar any `impl Trait`; see `arg_types` above.
+            let ty = &arg_types[i];
             let name = match &*arg.pat_type.pat {
                 syn::Pat::Ident(syn::PatIdent {
                     by_ref: None,
@@ -2907,7 +2958,7 @@ impl ast::ImportFunction {
                 syn::Pat::Wild(_) => Ident::new(&format!("__genarg_{i}"), Span::call_site()),
                 _ => bail_span!(
                     arg.pat_type.pat,
-                    "unsupported pattern in generic_per_mono imported function",
+                    "unsupported pattern in experimental_generic_mono imported function",
                 ),
             };
 
@@ -2943,8 +2994,8 @@ impl ast::ImportFunction {
                     });
                 } else if generics::references_generic_param(ty, &type_params) {
                     bail_span!(
-                        arg.pat_type.ty,
-                        "generic_per_mono only supports a bare shared reference to a generic \
+                        ty,
+                        "experimental_generic_mono only supports a bare shared reference to a generic \
                          type parameter (`&T`); mutable references (`&mut T`) and references \
                          nested inside another type (e.g. `Option<&T>`) are not supported — \
                          take the argument by value or use the type-erasure generic path"
@@ -3137,7 +3188,14 @@ impl ast::ImportFunction {
             let doc_comment = &self.doc_comment;
             quote! { #[doc = #doc_comment] }
         };
-        let generic_params = &self.generics.params;
+        // Includes any type parameters synthesized above from argument-position
+        // `impl Trait`, so the wrapper fn itself declares them by name — this is
+        // the un-desugared equivalent of what the user wrote.
+        let generic_params = {
+            let mut params = self.generics.params.clone();
+            params.extend(synthesized_params.iter().cloned());
+            params
+        };
         // The shim redeclares the wrapper's type *and* lifetime parameters,
         // since it's a nested item and inherits none of the wrapper's generics.
         // Type params need their inline bounds too: its signature names ABI
@@ -3164,6 +3222,7 @@ impl ast::ImportFunction {
             generics::lifetime_params_with_bounds(&self.generics)
                 .into_iter()
                 .chain(generics::type_params_with_bounds(&self.generics))
+                .chain(synthesized_params.iter().map(|p| quote! { #p }))
                 .collect();
         let where_clause = if where_bounds.is_empty() {
             quote! {}
@@ -3270,7 +3329,12 @@ impl ast::ImportFunction {
             // segment so we impl on the bare class (class generics are rejected
             // above, so this only removes defaulted/elided arguments).
             let mut class = class;
-            if let syn::Type::Path(syn::TypePath { qself: None, path }) = &mut class {
+            if let syn::Type::Path(syn::TypePath {
+                attrs: _,
+                qself: None,
+                path,
+            }) = &mut class
+            {
                 if let Some(segment) = path.segments.last_mut() {
                     segment.arguments = syn::PathArguments::None;
                 }
@@ -3348,6 +3412,7 @@ impl ast::ImportFunction {
                     let ident = &type_param.ident;
                     let bounds = type_param.bounds.clone();
                     let predicate = syn::WherePredicate::Type(syn::PredicateType {
+                        attrs: Vec::new(),
                         lifetimes: None,
                         bounded_ty: syn::parse_quote!(#ident),
                         colon_token: syn::Token![:](proc_macro2::Span::call_site()),
@@ -3583,6 +3648,7 @@ impl ast::ImportFunction {
 
         let ret_ty = self.js_ret.as_ref()?;
         let syn::Type::Path(syn::TypePath {
+            attrs: _,
             qself: None,
             ref path,
         }) = get_ty(ret_ty)
@@ -3647,7 +3713,7 @@ impl TryToTokens for DescribeImport<'_> {
         // archive member out of an rlib if something in the link references one
         // of its symbols. The monomorphised shim is instantiated in the
         // *downstream* crate's CGU, so it does not reference anything here — an
-        // upstream `extern "C"` block containing only `generic_per_mono`
+        // upstream `extern "C"` block containing only `experimental_generic_mono`
         // imports would leave no referenced symbol at all, the member would
         // never be pulled, and the crate's AST metadata would silently go
         // missing. The CLI then fails with "generic import monomorphisation
@@ -4184,7 +4250,7 @@ fn respan(input: TokenStream, span: &dyn ToTokens) -> TokenStream {
 /// async-import tests all resolve to `JsValue`/`JsString`.
 ///
 /// Both import codegen paths must agree here — [`DescribeImport`] for ordinary
-/// imports and [`ImportFunction::try_to_tokens_generic`] for `generic_per_mono`
+/// imports and [`ImportFunction::try_to_tokens_generic`] for `experimental_generic_mono`
 /// ones. They used to carry separate copies of this logic with a "keep the two in
 /// sync" comment; this helper is what makes that drift impossible.
 fn import_describe_ret(
@@ -4243,7 +4309,12 @@ pub(crate) fn detect_slice_or_option_slice(ty: &syn::Type) -> Option<SliceArg> {
         }
     }
     // `Option<&[T]>` — match shape `Option<...>` and recurse once.
-    if let syn::Type::Path(syn::TypePath { qself: None, path }) = ty {
+    if let syn::Type::Path(syn::TypePath {
+        attrs: _,
+        qself: None,
+        path,
+    }) = ty
+    {
         if let Some(seg) = path.segments.last() {
             if seg.ident == "Option" {
                 if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
@@ -4273,7 +4344,12 @@ pub(crate) fn detect_slice_or_option_slice(ty: &syn::Type) -> Option<SliceArg> {
 /// `Result` alias or a re-ordered alias will not be recognised, which only means
 /// a diagnostic is skipped.
 fn result_err_ty(ty: &syn::Type) -> Option<&syn::Type> {
-    let syn::Type::Path(syn::TypePath { qself: None, path }) = get_ty(ty) else {
+    let syn::Type::Path(syn::TypePath {
+        attrs: _,
+        qself: None,
+        path,
+    }) = get_ty(ty)
+    else {
         return None;
     };
     let syn::PathArguments::AngleBracketed(args) = &path.segments.last()?.arguments else {

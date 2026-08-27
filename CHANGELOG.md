@@ -9,6 +9,22 @@
   info to a separate `*_bg.debug.wasm` file. Use `--debug-info-url` to set
   the recorded URL for the debug info. [#5279](https://github.com/wasm-bindgen/wasm-bindgen/pull/5279)
 
+* Added `#[wasm_bindgen(experimental_generic_mono)]` for imported functions,
+  which binds a generic import once per monomorphisation instead of erasing
+  its type parameters to `JsValue`. It can be applied to an individual import
+  or to a whole `extern "C"` block, which every generic function in the block
+  then inherits. Each instantiation gets its own descriptor, so arguments and
+  return values are marshalled at their concrete types (a `u32` crosses as a
+  number, a `String` as a string) rather than being boxed. Trait bounds,
+  `where` predicates (including higher-ranked ones), associated-type
+  projections, lifetime parameters, argument-position `impl Trait`, `async`,
+  `catch`, and `slice_to_array` are all supported; see
+  [the guide](https://wasm-bindgen.github.io/wasm-bindgen/reference/attributes/on-js-imports/experimental_generic_mono.html)
+  for the supported surface and the shapes that are rejected. The attribute
+  is experimental and may change as it stabilizes.
+  [#5230](https://github.com/wasm-bindgen/wasm-bindgen/pull/5230)
+  [#5272](https://github.com/wasm-bindgen/wasm-bindgen/pull/5272)
+
 * Added an experimental `--experimental-memory-discard` flag which replaces an
   `env.__wbindgen_memory_discard` function import with a local trampoline
   containing the `memory.discard` instruction from the memory-control
@@ -17,16 +33,67 @@
 
 ### Changed
 
+* Export shim symbols are now mangled with a per-crate hash, so identically
+  named exports from different crates (or two versions of one crate) no
+  longer fail the link with duplicate-symbol errors; the CLI restores the
+  canonical names in the final module. Same-named `#[wasm_bindgen(private)]`
+  structs/enums now coexist (numbered `Name`, `Name2`, ... internally in the
+  generated bindings), while genuinely conflicting public exports are
+  reported as a wasm-bindgen error instead of a wasm-ld failure. Requires
+  matching `wasm-bindgen` and CLI versions (schema bump).
+  [#2247](https://github.com/wasm-bindgen/wasm-bindgen/issues/2247)
+
 * Setting `js_namespace` on both an `extern "C"` block and an item inside it
   is now a hard error. Nested paths must be written in a single attribute,
   e.g. `js_namespace = ["a", "b"]`. The previous behavior silently dropped
   the block-level namespace.
   [#4324](https://github.com/wasm-bindgen/wasm-bindgen/issues/4324)
+* Changed WebGPU `setImmediates` APIs to take immutable u8 slice.
+  [#5289](https://github.com/wasm-bindgen/wasm-bindgen/pull/5289)
+
+* Emscripten glue no longer reads `wasmExports['name']` inline inside inner
+  functions. It now references the asmjs-mangled identifiers emcc's own
+  top-level `assignWasmExports` receiving code binds for every wasm export
+  (e.g. `___wbindgen_malloc`, `___wbindgen_externrefs`), which are the
+  canonical DCE-graph pairs: wasm-metadce keeps exactly the exports the
+  included glue uses (previously internal exports and the externref table
+  could be stripped or left unrenamed by the import/export minifier at `-O2`,
+  breaking at runtime). Hoisted classes are now emitted as `=`-prefixed
+  string value snippets so jsifier declares them as
+  `export var Class = class Class {...}` instead of an `export class`
+  declaration, which crashes emcc's acorn-optimizer under
+  `-sMODULARIZE=instance`.
 
 ### Fixed
 
+* Fixed `js_namespace` exports missing from the bundler target's entry module
+  re-export list, making namespaces unreachable when importing the package.
+  [#5267](https://github.com/wasm-bindgen/wasm-bindgen/issues/5267)
+
+* The CLI now reports an actionable error when the `__wasm_bindgen_unstable`
+  custom section is missing from a module that still contains wasm-bindgen
+  shims (e.g. stripped by `llvm-objcopy --strip-all`, which removes all custom
+  sections since LLVM 23), instead of the confusing
+  ``import of `X` doesn't have an adapter listed``.
+  [#5268](https://github.com/wasm-bindgen/wasm-bindgen/issues/5268)
+
 * Fix `js-sys` wasm64 build with `atomics` feature.
   [#5274](https://github.com/wasm-bindgen/wasm-bindgen/issues/5274)
+
+* Declare `initSync` in the generated TypeScript definitions for
+  `--target no-modules`, matching the `wasm_bindgen.initSync` function that
+  the JS output already exposes.
+  [#5284](https://github.com/wasm-bindgen/wasm-bindgen/issues/5284)
+* Removed the last panicking code paths from `externref` table management:
+  `RefCell::borrow_mut()` embedded panic location data (including the source
+  path string) in `.rodata` of optimized builds, which not even `wasm-opt`
+  could remove.
+  [#5292](https://github.com/wasm-bindgen/wasm-bindgen/issues/5292)
+
+* Fix `--no-modules-global` being ignored: the custom global name is now used
+  for the generated JS binding and TypeScript declarations, and the name is
+  validated as a JS identifier.
+  [#5286](https://github.com/wasm-bindgen/wasm-bindgen/issues/5286)
 
 ### Removed
 
@@ -36,18 +103,6 @@
 
 * [Navigation API](https://developer.mozilla.org/en-US/docs/Web/API/Navigation_API)
   to `web-sys` [#5247](https://github.com/wasm-bindgen/wasm-bindgen/pull/5247)
-
-* Added `#[wasm_bindgen(generic_per_mono)]` for imported functions, which binds a
-  generic import once per monomorphisation instead of erasing its type
-  parameters to `JsValue`. It can be applied to an individual import or to a
-  whole `extern "C"` block, which every function in the block then inherits.
-  Each instantiation gets its own descriptor, so
-  arguments and return values are marshalled at their concrete types (a `u32`
-  crosses as a number, a `String` as a string) rather than being boxed. Trait
-  bounds, `where` predicates (including higher-ranked ones), associated-type
-  projections, lifetime parameters, `async`, `catch`, and `slice_to_array` are
-  all supported; see [the guide](https://wasm-bindgen.github.io/wasm-bindgen/reference/attributes/on-js-imports/generic_per_mono.html)
-  for the supported surface and the shapes that are rejected.
 
 * Added `riscv64gc-unknown-linux-gnu` release artifacts.
   [#5265](https://github.com/wasm-bindgen/wasm-bindgen/pull/5265)
@@ -78,6 +133,12 @@
   Compatible with `catch` (rejections as `Err`), `async`, and
   `panic=unwind`.
   [#5193](https://github.com/wasm-bindgen/wasm-bindgen/pull/5193)
+
+* Added a `--ts-typed-array-buffers` CLI flag to declare owned typed-array
+  return values (e.g. `Vec<u8>`) as `Uint8Array<ArrayBuffer>` in generated
+  TypeScript, since they are always copied into a fresh, non-shared
+  `ArrayBuffer`. Requires TypeScript 5.7+.
+  [#5263](https://github.com/wasm-bindgen/wasm-bindgen/pull/5263)
 
 ### Changed
 

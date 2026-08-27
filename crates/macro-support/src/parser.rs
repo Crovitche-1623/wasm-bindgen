@@ -130,7 +130,7 @@ macro_rules! attrgen {
             // Opt-in to the experimental per-monomorphisation generic import
             // codegen path (interpreter-discovered, marker-terminated) instead
             // of the type-erasure path.
-            (generic_per_mono, true, GenericPerMono(Span)),
+            (experimental_generic_mono, true, GenericPerMono(Span)),
 
             // For testing purposes only.
             (assert_no_shim, false, AssertNoShim(Span)),
@@ -993,6 +993,7 @@ impl<'a>
 
             let class_name = match class_ty {
                 syn::Type::Path(syn::TypePath {
+                    attrs: _,
                     qself: None,
                     ref path,
                 }) => path,
@@ -1015,6 +1016,7 @@ impl<'a>
                 .unwrap_or_else(|| cls.unraw().to_string());
 
             let ty = syn::Type::Path(syn::TypePath {
+                attrs: Vec::new(),
                 qself: None,
                 path: syn::Path {
                     leading_colon: None,
@@ -1039,6 +1041,7 @@ impl<'a>
             };
             let class_name = match get_ty(class) {
                 syn::Type::Path(syn::TypePath {
+                    attrs: _,
                     qself: None,
                     ref path,
                 }) => path,
@@ -1069,7 +1072,7 @@ impl<'a>
         }
 
         let assert_no_shim = opts.assert_no_shim();
-        // `generic_per_mono` is inherited from the enclosing `extern "C"` block,
+        // `experimental_generic_mono` is inherited from the enclosing `extern "C"` block,
         // optionally OR'd with a fn-level attribute, exactly like
         // `slice_to_array` above.
         //
@@ -1083,8 +1086,18 @@ impl<'a>
         // Writing the attribute *on* a non-generic function is still an error
         // (raised in codegen): there the user named a specific function and the
         // request cannot be honoured, so silence would hide a real mistake.
-        let fn_generic_per_mono = opts.generic_per_mono().is_some();
-        let is_generic = self.sig.generics.type_params().next().is_some();
+        let fn_generic_per_mono = opts.experimental_generic_mono().is_some();
+        // A named type parameter isn't the only way a signature is generic:
+        // argument-position `impl Trait` desugars to an anonymous one that
+        // never appears in `self.sig.generics`, so it has to be checked for
+        // separately, or a bare-`impl Trait` function would look non-generic
+        // to the block-level flag above (despite `experimental_generic_mono` fully
+        // supporting it; see `codegen::try_to_tokens_generic`).
+        let is_generic = self.sig.generics.type_params().next().is_some()
+            || self.sig.inputs.iter().any(|arg| match arg {
+                syn::FnArg::Typed(pat_type) => crate::generics::has_impl_trait(&pat_type.ty),
+                syn::FnArg::Receiver(_) => false,
+            });
         let generic_per_mono = fn_generic_per_mono || (block_generic_per_mono && is_generic);
 
         // Both of the following are rejected here rather than in cli-support so
@@ -1096,7 +1109,7 @@ impl<'a>
             if let Some(span) = assert_no_shim {
                 return Err(Diagnostic::span_error(
                     *span,
-                    "`assert_no_shim` cannot be used with `generic_per_mono`, which always \
+                    "`assert_no_shim` cannot be used with `experimental_generic_mono`, which always \
                      generates one shim per monomorphisation",
                 ));
             }
@@ -1106,7 +1119,7 @@ impl<'a>
             if let Some(span) = opts.suspending() {
                 return Err(Diagnostic::span_error(
                     *span,
-                    "`suspending` cannot be used with `generic_per_mono`; use the \
+                    "`suspending` cannot be used with `experimental_generic_mono`; use the \
                      type-erasure generic path for suspending imports",
                 ));
             }
@@ -1115,7 +1128,7 @@ impl<'a>
             if opts.reexport().is_some() {
                 return Err(Diagnostic::span_error(
                     self.sig.ident.span(),
-                    "`reexport` cannot be used with `generic_per_mono`, because one binding is \
+                    "`reexport` cannot be used with `experimental_generic_mono`, because one binding is \
                      manufactured per monomorphisation and there is no single shim to reexport; \
                      remove the reexport or use the type-erasure generic path",
                 ));
@@ -1296,7 +1309,7 @@ impl ConvertToAst<(&ast::Program, BindgenAttrs)> for syn::ForeignItemType {
             if param.default.is_none() {
                 let generics = generics.get_or_insert_with(|| self.generics.clone());
                 let type_param_mut = generics.type_params_mut().nth(n).unwrap();
-                type_param_mut.default = Some(syn::parse_quote! { JsValue });
+                type_param_mut.default = Some((Default::default(), syn::parse_quote! { JsValue }));
             }
         }
 
@@ -1483,18 +1496,27 @@ impl ConvertToAst<(BindgenAttrs, Vec<FnArgAttrs>)> for syn::ItemFn {
 fn get_self_method(r: syn::Receiver) -> ast::MethodSelf {
     // The tricky part here is that `r` can have many forms. E.g. `self`,
     // `&self`, `&mut self`, `self: Self`, `self: &Self`, `self: &mut Self`,
-    // `self: Box<Self>`, `self: Rc<Self>`, etc.
-    // Luckily, syn always populates the `ty` field with the type of `self`, so
-    // e.g. `&self` gets the type `&Self`. So we only have check whether the
-    // type is a reference or not.
-    match &*r.ty {
-        syn::Type::Reference(ty) => {
-            if ty.mutability.is_some() {
+    // `self: Box<Self>`, `self: Rc<Self>`, etc. The shorthand forms are
+    // covered by `ReceiverKind::Value`/`ReceiverKind::Reference`; for the
+    // `self: Ty` forms we check whether the explicit type is a reference.
+    match &r.kind {
+        syn::ReceiverKind::Reference(_, _, mutability) => {
+            if mutability.is_some() {
                 ast::MethodSelf::RefMutable
             } else {
                 ast::MethodSelf::RefShared
             }
         }
+        syn::ReceiverKind::Typed(_, ty) => match &**ty {
+            syn::Type::Reference(ty) => {
+                if ty.mutability.is_some() {
+                    ast::MethodSelf::RefMutable
+                } else {
+                    ast::MethodSelf::RefShared
+                }
+            }
+            _ => ast::MethodSelf::ByValue,
+        },
         _ => ast::MethodSelf::ByValue,
     }
 }
@@ -1676,7 +1698,7 @@ fn function_from_decl(
             name,
             rust_attrs: attrs,
             rust_vis: vis,
-            r#unsafe: sig.unsafety.is_some(),
+            r#unsafe: matches!(sig.safety, syn::Safety::Unsafe(_)),
             r#async: sig.asyncness.is_some(),
             jspi: opts.jspi().is_some(),
             generate_typescript: opts.skip_typescript().is_none(),
@@ -2027,9 +2049,9 @@ impl<'a> MacroParse<(Option<BindgenAttrs>, &'a mut TokenStream)> for syn::Item {
 
 impl MacroParse<BindgenAttrs> for &mut syn::ItemImpl {
     fn macro_parse(self, program: &mut ast::Program, opts: BindgenAttrs) -> Result<(), Diagnostic> {
-        if self.defaultness.is_some() {
+        if self.modifiers.defaultness.is_some() {
             bail_span!(
-                self.defaultness,
+                self.modifiers.defaultness,
                 "#[wasm_bindgen] default impls are not supported"
             );
         }
@@ -2039,7 +2061,7 @@ impl MacroParse<BindgenAttrs> for &mut syn::ItemImpl {
                 "#[wasm_bindgen] unsafe impls are not supported"
             );
         }
-        if let Some((_, path, _)) = &self.trait_ {
+        if let Some((path, _)) = &self.trait_ {
             bail_span!(path, "#[wasm_bindgen] trait impls are not supported");
         }
         if !self.generics.params.is_empty() {
@@ -2050,6 +2072,7 @@ impl MacroParse<BindgenAttrs> for &mut syn::ItemImpl {
         }
         let name = match get_ty(&self.self_ty) {
             syn::Type::Path(syn::TypePath {
+                attrs: _,
                 qself: None,
                 ref path,
             }) => path,
@@ -2193,7 +2216,7 @@ impl MacroParse<&ClassMarker> for &mut syn::ImplItemFn {
             syn::Visibility::Public(_) => {}
             _ => return Ok(()),
         }
-        if self.defaultness.is_some() {
+        if self.modifiers.defaultness.is_some() {
             panic!("default methods are not supported");
         }
         if self.sig.constness.is_some() {
@@ -2719,7 +2742,7 @@ impl MacroParse<BindgenAttrs> for syn::ItemForeignMod {
             .map_err(|e| errors.push(e))
             .unwrap_or_default();
         let slice_to_array = opts.slice_to_array().is_some();
-        let generic_per_mono = opts.generic_per_mono().is_some();
+        let generic_per_mono = opts.experimental_generic_mono().is_some();
         for item in self.items.into_iter() {
             let ctx = ForeignItemCtx {
                 module: module.clone(),
@@ -2744,9 +2767,9 @@ struct ForeignItemCtx {
     /// function inside the `extern "C"` block. Per-fn / per-arg
     /// `slice_to_array` ORs on top of this.
     slice_to_array: bool,
-    /// Block-level `generic_per_mono` flag inherited by every *generic* foreign
+    /// Block-level `experimental_generic_mono` flag inherited by every *generic* foreign
     /// function inside the `extern "C"` block, opting them onto the
-    /// per-monomorphisation codegen path. A per-fn `generic_per_mono` ORs on
+    /// per-monomorphisation codegen path. A per-fn `experimental_generic_mono` ORs on
     /// top of this.
     ///
     /// Like `slice_to_array`, this is a no-op where it cannot apply: the
@@ -2962,6 +2985,7 @@ fn extract_first_ty_param(ty: Option<&syn::Type>) -> Result<Option<syn::Type>, D
     };
     let path = match *get_ty(t) {
         syn::Type::Path(syn::TypePath {
+            attrs: _,
             qself: None,
             ref path,
         }) => path,
@@ -3106,7 +3130,7 @@ fn validate_generic_type_param_bound(bound: &syn::TypeParamBound) -> Result<(), 
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             // Higher-ranked trait bounds (for<'a>) are now supported
-            if let syn::TraitBoundModifier::Maybe(question) = trait_bound.modifier {
+            if let Some(question) = &trait_bound.maybe {
                 bail_generic_unsupported(question)?;
             }
         }
